@@ -217,16 +217,10 @@ async def test_a_failed_reconnect_is_a_failed_cycle_not_a_crash(
         await coordinator._async_update_data()
 
 
-async def test_transports_that_reconnect_themselves_still_fail_fast(
+async def test_disconnected_websocket_does_not_restart_the_api(
     coordinator: PitBossDataUpdateCoordinator, mock_pitboss: Mock
 ) -> None:
-    """Without the opt-in, a disconnected transport is not spoken to.
-
-    Bluetooth is reconnected by the discovery callback and the websocket by
-    its own loop; calling `connect()` on those from here is not safe on the
-    pinned pytboss (a websocket mid-backoff would start a second receive
-    loop).
-    """
+    """The websocket transport owns its reconnect loop."""
     coordinator._api_started = True
     mock_pitboss.is_connected.return_value = False
 

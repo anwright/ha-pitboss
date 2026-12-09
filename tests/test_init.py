@@ -2,6 +2,7 @@ from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from bleak.exc import BleakError
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
@@ -250,7 +251,8 @@ async def test_setup_entry_ble_offline_loads_and_reconnects_on_advertisement(
     """A powered-off BLE grill finishes setup and connects when it advertises."""
     registered_callbacks: list[bluetooth.BluetoothCallback] = []
 
-    def capture_callback(_hass, cb, _matcher, _mode):
+    def capture_callback(_hass, cb, _matcher, _mode, *, replay):
+        assert replay is bluetooth.BluetoothCallbackReplay.NEWEST_FIRST
         registered_callbacks.append(cb)
         return lambda: None
 
@@ -333,6 +335,66 @@ async def test_setup_entry_ble_without_adapter_raises_not_ready(
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.SETUP_RETRY
+
+
+async def test_ble_poll_reconnects_using_the_latest_cached_advertisement(
+    hass: HomeAssistant, mock_pitboss: Mock
+) -> None:
+    """A BLE drop can happen after an advertisement for a new address."""
+    entry = MockConfigEntry(
+        title="title",
+        domain=DOMAIN,
+        data={
+            CONF_DEVICE_ID: "mygrill",
+            CONF_MODEL: "PBV4PS2",
+            CONF_PROTOCOL: PROTOCOL_BLE,
+        },
+        unique_id="mygrillid",
+    )
+    older_device = Mock()
+    newest_device = Mock()
+    older = Mock(time=1.0, device=older_device)
+    newest = Mock(time=2.0, device=newest_device)
+    unrelated = Mock(time=3.0, device=Mock())
+    older.name = newest.name = "mygrill"
+    unrelated.name = "othergrill"
+
+    with (
+        patch("pytboss.ble.BleConnection", autospec=True) as mock_ble_cls,
+        patch(
+            "homeassistant.components.bluetooth.async_discovered_service_info",
+            return_value=[newest, older, unrelated],
+        ),
+    ):
+        conn = mock_ble_cls.return_value
+        conn.is_connected.return_value = True
+        mock_pitboss.is_connected.side_effect = conn.is_connected
+        mock_pitboss.get_state.return_value = {"moduleIsOn": True, "grillTemp": 225}
+
+        entry.add_to_hass(hass)
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        async def reconnect(_device):
+            if conn.reset_device.await_count == 1:
+                raise BleakError("First connection attempt failed")
+            conn.is_connected.return_value = True
+
+        conn.reset_device.side_effect = reconnect
+        conn.is_connected.return_value = False
+        coordinator: PitBossDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+
+        # The scanner reports no new advertisements in either cycle.
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        conn.reset_device.assert_awaited_once_with(newest_device)
+        assert not coordinator.last_update_success
+
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert conn.reset_device.await_count == 2
+        conn.reset_device.assert_awaited_with(newest_device)
+        assert coordinator.last_update_success
 
 
 async def test_setup_entry_local_offline_loads_with_unavailable_entities(

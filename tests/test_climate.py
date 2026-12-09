@@ -2,13 +2,14 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from math import floor
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from conftest import get_entity
 from homeassistant.components.climate.const import HVACAction, HVACMode
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
+from pytboss.exceptions import Unauthorized
 from pytboss.grills import StateDict
 from pytest_homeassistant.common import (
     MockConfigEntry,
@@ -174,15 +175,22 @@ async def test_set_hvac_mode_heat_is_a_safety_noop(
 
 
 @pytest.mark.parametrize("model", ["PBV4PS2"])
+@pytest.mark.parametrize("retry", [False, True])
 async def test_set_temperature(
     hass: HomeAssistant,
     mock_add_config_entry: Callable[[], Awaitable[MockConfigEntry]],
     mock_pitboss: Mock,
+    retry: bool,
 ) -> None:
     entry = await mock_add_config_entry()
     coordinator: PitBossDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
     coordinator.async_set_updated_data({"moduleIsOn": True, "isFahrenheit": True})
     await hass.async_block_till_done()
+    if retry:
+        mock_pitboss.set_grill_temperature.side_effect = [
+            Unauthorized("Unauthorized", 401),
+            None,
+        ]
 
     await hass.services.async_call(
         "climate",
@@ -193,11 +201,45 @@ async def test_set_temperature(
     # PBV4PS2's board takes setpoints in tens; 275 is not on its list. The
     # entity snaps with the same arithmetic pytboss does, so what is sent --
     # and shown -- is the value the board will actually report.
-    mock_pitboss.set_grill_temperature.assert_awaited_once_with(270)
+    assert mock_pitboss.set_grill_temperature.await_args_list == [call(270)] * (
+        2 if retry else 1
+    )
 
     state = hass.states.get(ENTITY_ID)
     assert state is not None
     assert state.attributes["temperature"] == 270.0
+
+
+@pytest.mark.parametrize("model", ["PBV4PS2"])
+@pytest.mark.parametrize(
+    ("error", "attempts"), [(Unauthorized("Unauthorized", 401), 2), (TimeoutError(), 1)]
+)
+async def test_set_temperature_failure_keeps_the_reported_setpoint(
+    hass: HomeAssistant,
+    mock_add_config_entry: Callable[[], Awaitable[MockConfigEntry]],
+    mock_pitboss: Mock,
+    error: Exception,
+    attempts: int,
+) -> None:
+    entry = await mock_add_config_entry()
+    coordinator: PitBossDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator.async_set_updated_data(
+        {"moduleIsOn": True, "isFahrenheit": True, "grillSetTemp": 250}
+    )
+    mock_pitboss.set_grill_temperature.side_effect = error
+
+    with pytest.raises(type(error)):
+        await hass.services.async_call(
+            "climate",
+            "set_temperature",
+            {"entity_id": ENTITY_ID, "temperature": 270},
+            blocking=True,
+        )
+
+    assert mock_pitboss.set_grill_temperature.await_args_list == [call(270)] * attempts
+    state = hass.states.get(ENTITY_ID)
+    assert state is not None
+    assert state.attributes["temperature"] == 250.0
 
 
 @pytest.mark.parametrize("model", ["PBV4PS2"])

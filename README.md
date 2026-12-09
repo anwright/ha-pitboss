@@ -38,6 +38,8 @@ dependency is updated.
 | `wss` (default) | `socket.dansonscorp.com`, the vendor's relay | **Yes** |
 | `local` | HTTP on your own network, directly | No |
 
+With Bluetooth, PitBoss tries to reconnect when Home Assistant sees the grill advertise. When a poll finds the link disconnected, PitBoss can also retry using the latest connectable address in Home Assistant's Bluetooth history.
+
 **`wss` is not a local connection.** Despite being described as "WiFi", it connects outbound to Dansons' servers, which relay to your grill. It is the default because it is the more reliable of the two — Bluetooth range and adapter quirks cause most connection problems — but if you want no cloud in the path, choose `ble`.
 
 **`local` is the genuinely local option, but not every grill has it.** It talks to the RPC interface the grill's own firmware serves on your network — no cloud in the path and no Bluetooth range to fight. The ESP-IDF firmware line (versioned `16.x`) serves no HTTP endpoint at all, and the others serve it only when `http.enable` is set on the unit; nothing here can turn it on. The setup form checks by connecting: if no grill answers at the address you give, it says so rather than creating a broken entry.
@@ -57,7 +59,7 @@ dependency is updated.
 
 ### Entity details
 
-- **Climate (`Grill temperature`):** Current and target temperature, plus HVAC action. Target temperatures snap to the values the control board actually accepts — the board silently ignores anything else. Setting HVAC mode to `off` turns the grill off and leaves the setpoint alone.
+- **Climate (`Grill temperature`):** Current and target temperature, plus HVAC action. The integration snaps requested temperatures to values the control board accepts and retries once after an `Unauthorized` response. Setting HVAC mode to `off` turns the grill off and leaves the setpoint alone.
 - **Sensor (`MPC`/`P2`–`P4`, or `Probe 1`–`Probe 4`):** Probe temperatures in the grill's current unit. On grills with a meat probe control port, probe 1 is labelled `MPC` to match what is printed by the socket; other grills keep numbered names. Only as many probes as the grill has are enabled.
 - **Number (`… target`):** A target for every probe the board supports, not just the first two. Targets can be set while the probe is unplugged and while the grill is off — they are held and sent when the grill comes on.
 - **Sensor (`Smoker temperature`), disabled by default:** A smoke-box reading, on the 111 of 137 models whose control board reports one — it is a field of its own on the wire, not a second name for the grill temperature. Off by default because what it reads on any particular grill has not been checked against hardware: a combo model with a separate smoke box is not the same appliance as a pellet grill that merely decodes the field. Grills whose board never reports it get no entity at all.

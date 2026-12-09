@@ -1,5 +1,7 @@
 """DataUpdateCoordinator for PitBoss."""
 
+from asyncio import Lock
+from collections.abc import Callable
 from math import floor
 from time import monotonic
 
@@ -49,17 +51,13 @@ class PitBossDataUpdateCoordinator(DataUpdateCoordinator[StateDict]):
         device_info: DeviceInfo,
         api: PitBoss,
         reconnect_on_poll: bool = False,
+        reconnect_ble: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the coordinator.
 
-        `reconnect_on_poll` is for transports with no reconnect of their own.
-        Bluetooth is reconnected by the discovery callback and the websocket
-        transport by its internal loop, so for those a disconnected transport
-        fails the cycle fast and something else restores it. The local HTTP
-        transport is request/response: its recovery *is* the next request,
-        which never comes if every cycle refuses to talk to a transport that
-        reports disconnected -- one failed request would strand it until a
-        reload.
+        Local HTTP reconnects inline so the poll can continue. Bluetooth
+        starts a connection attempt in a separate task, and the websocket
+        transport manages its own connection.
         """
         super().__init__(
             hass=hass,
@@ -71,6 +69,7 @@ class PitBossDataUpdateCoordinator(DataUpdateCoordinator[StateDict]):
         self.device_info = device_info
         self.api = api
         self._reconnect_on_poll = reconnect_on_poll
+        self._reconnect_ble = reconnect_ble
         self._api_started = False
         # Latest Sys.GetInfo payload from the control board.
         self.sys_info: dict = {}
@@ -100,6 +99,7 @@ class PitBossDataUpdateCoordinator(DataUpdateCoordinator[StateDict]):
         # whichever one was used would leave the other showing the old
         # setpoint for the length of the settle window. `probe_targets` lives
         # here for the same reason.
+        self._setpoint_lock = Lock()
         self._pending_setpoint: float | None = None
         self._pending_setpoint_unit: str | None = None
         self._cancel_setpoint_settle: CALLBACK_TYPE | None = None
@@ -179,10 +179,22 @@ class PitBossDataUpdateCoordinator(DataUpdateCoordinator[StateDict]):
 
     async def async_set_grill_setpoint(self, temp: float) -> None:
         """Send a grill setpoint, and hold it until the grill confirms it."""
-        wanted = self.snap_setpoint(temp)
-        await self.api.set_grill_temperature(int(wanted))
+        # Keep a retry ahead of any subsequent setpoint request from either
+        # control so it cannot overwrite a newer setting.
+        async with self._setpoint_lock:
+            unit = self.grill_unit
+            wanted = self.snap_setpoint(temp)
+            try:
+                await self.api.set_grill_temperature(int(wanted))
+            except Unauthorized:
+                if self.grill_unit != unit:
+                    raise
+                # A rejected write can succeed when repeated. Retry only a
+                # definite rejection, since a timed-out write may have landed.
+                self.logger.debug("Retrying the setpoint after a password rejection")
+                await self.api.set_grill_temperature(int(wanted))
         self._pending_setpoint = wanted
-        self._pending_setpoint_unit = self.grill_unit
+        self._pending_setpoint_unit = unit
         self.async_update_listeners()
         # The MCU reports back within a couple of seconds; an immediate
         # refresh would only read the cleared status. A second set inside the
@@ -618,20 +630,11 @@ class PitBossDataUpdateCoordinator(DataUpdateCoordinator[StateDict]):
             await self._start_api()
 
         if not self.api.is_connected():
+            if self._reconnect_ble is not None:
+                self._reconnect_ble()
             if not self._reconnect_on_poll:
-                # Bluetooth and the websocket transport reconnect themselves;
-                # fail the cycle fast and let them.
                 raise UpdateFailed("Grill not connected")
-            # The local HTTP transport recovers only by being spoken to, and
-            # a poll is the only speaker. `connect()` is its reachability
-            # probe, so success here means connected again. Still gated on
-            # the protocol rather than done for everyone: the other two
-            # transports own their reconnect, and a poll reaching into that
-            # races whatever they already have in flight. It used to be
-            # unsafe outright -- `connect()` on a websocket mid-backoff
-            # started a second receive loop -- which pytboss#572 fixed by
-            # serializing the lifecycle, so this is now a question of who
-            # owns reconnection rather than of corruption.
+            # The local HTTP transport uses connect() as its reachability probe.
             self.logger.debug("Reconnecting to the grill")
             await self._start_api()
 

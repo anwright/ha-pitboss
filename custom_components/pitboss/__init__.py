@@ -5,10 +5,13 @@ For more details about this integration, please refer to
 https://github.com/dknowles2/ha-pitboss
 """
 
+from asyncio import Task
+from collections.abc import Callable
+
 from bleak.backends.device import BLEDevice
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth.match import LOCAL_NAME
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import (
     CONF_DEVICE_ID,
     CONF_HOST,
@@ -56,13 +59,19 @@ PLATFORMS: list[Platform] = [
 
 def _connect_ble(
     hass: HomeAssistant, entry: ConfigEntry, device_id: str
-) -> ble.BleConnection:
+) -> tuple[ble.BleConnection, Callable[[], None]]:
     if not bluetooth.async_scanner_count(hass, connectable=True):
         raise ConfigEntryNotReady("No connectable Bluetooth adapter available")
 
     conn = ble.BleConnection(None, loop=hass.loop)  # type: ignore
+    reconnect_task: Task[None] | None = None
 
     async def reset_device(ble_device: BLEDevice) -> None:
+        if hass.is_stopping or entry.state not in (
+            ConfigEntryState.SETUP_IN_PROGRESS,
+            ConfigEntryState.LOADED,
+        ):
+            return
         try:
             await conn.reset_device(ble_device)
         except Exception as ex:  # noqa: BLE001
@@ -74,14 +83,38 @@ def _connect_ble(
             await coordinator.async_request_refresh()
 
     @callback
+    def _schedule_reconnect(ble_device: BLEDevice) -> None:
+        nonlocal reconnect_task
+        if conn.is_connected() or (
+            reconnect_task is not None and not reconnect_task.done()
+        ):
+            return
+        reconnect_task = entry.async_create_task(
+            hass, reset_device(ble_device), eager_start=False
+        )
+
+    @callback
     def _detection_callback(
         service_info: bluetooth.BluetoothServiceInfoBleak,
         change: bluetooth.BluetoothChange,
     ) -> None:
         LOGGER.debug("Bluetooth device detected: %s (%s)", service_info, change)
-        if conn.is_connected():
+        _schedule_reconnect(service_info.device)
+
+    @callback
+    def _reconnect_from_history() -> None:
+        # HA can suppress identical advertisements even after a GATT drop.
+        # Use its newest matching device since the grill can change addresses.
+        if entry.state is not ConfigEntryState.LOADED:
             return
-        entry.async_create_task(hass, reset_device(service_info.device))
+        discovered = bluetooth.async_discovered_service_info(hass, connectable=True)
+        latest = max(
+            (info for info in discovered if info.name == device_id),
+            key=lambda info: info.time,
+            default=None,
+        )
+        if latest is not None:
+            _schedule_reconnect(latest.device)
 
     entry.async_on_unload(
         bluetooth.async_register_callback(
@@ -89,10 +122,11 @@ def _connect_ble(
             _detection_callback,
             bluetooth.BluetoothCallbackMatcher({LOCAL_NAME: device_id}),
             bluetooth.BluetoothScanningMode.ACTIVE,
+            replay=bluetooth.BluetoothCallbackReplay.NEWEST_FIRST,
         )
     )
 
-    return conn
+    return conn, _reconnect_from_history
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -112,6 +146,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     model = entry.data[CONF_MODEL]
     password = entry.data.get(CONF_PASSWORD, "")
     conn: Transport
+    reconnect_ble = None
 
     if (protocol := entry.data.get(CONF_PROTOCOL, DEFAULT_PROTOCOL)) == PROTOCOL_WSS:
         conn = wss.WebSocketConnection(
@@ -122,7 +157,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry.data[CONF_HOST], session=async_get_clientsession(hass), loop=hass.loop
         )
     elif protocol == PROTOCOL_BLE:
-        conn = _connect_ble(hass, entry, device_id)
+        conn, reconnect_ble = _connect_ble(hass, entry, device_id)
     else:
         raise ValueError(f"Unknown protocol: {protocol}")
 
@@ -172,6 +207,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # HTTP is request/response: no background reconnect exists, so the
         # poll loop has to be the one to re-establish a dropped grill.
         reconnect_on_poll=protocol == PROTOCOL_LOCAL,
+        reconnect_ble=reconnect_ble,
     )
     try:
         await coordinator.async_config_entry_first_refresh()
